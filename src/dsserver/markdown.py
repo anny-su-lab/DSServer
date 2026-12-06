@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,27 @@ SECTION_LABELS = {
 }
 
 IMAGE_PLACEHOLDER = "[图片]"
+
+BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def beijing_stamp(ts: str) -> str:
+    """Filename timestamp ``YYYY-MM-DD_HHMM`` in Beijing time.
+
+    Records carry UTC ISO timestamps. Filenames are for the owner, so slice
+    nothing: convert to Beijing time and keep minutes. An unusable timestamp
+    yields an empty prefix, matching the old missing-date behaviour.
+    """
+    text = str(ts).strip()
+    if not text:
+        return ""
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(BEIJING_TZ).strftime("%Y-%m-%d_%H%M")
 
 
 def is_image_part(part: Any) -> bool:
@@ -194,6 +216,7 @@ class Conversation:
     filename: str
     title: str
     date: str
+    stamp: str
     model: str | None
     branch: int = 0
     name: str | None = None
@@ -211,10 +234,11 @@ def _new_conversation(
     used_names: set[str],
     branch: int,
 ) -> Conversation:
-    date = str(record.get("ts", ""))[:10]
+    stamp = beijing_stamp(str(record.get("ts", "")))
+    date = stamp[:10]
     title = _default_title(msgs, record)
     slug = _slug(title)
-    stem = f"{date}-{slug or key[:8]}"
+    stem = f"{stamp}-{slug or key[:8]}"
     if branch > 0 and not _is_saved(record):
         stem = f"{stem}-b{branch + 1}"
     return Conversation(
@@ -222,6 +246,7 @@ def _new_conversation(
         filename=_unique_filename(stem, used_names),
         title=title,
         date=date,
+        stamp=stamp,
         model=(record.get("request") or {}).get("model"),
         branch=branch,
     )
@@ -378,7 +403,7 @@ class ConversationIndex:
         title = _default_title(msgs, record)
         if title == conversation.title:
             return
-        stem = f"{conversation.date}-{_slug(title) or conversation.key[:8]}"
+        stem = f"{conversation.stamp}-{_slug(title) or conversation.key[:8]}"
         self._used_names.discard(conversation.filename.lower())
         conversation.title = title
         conversation.filename = _unique_filename(stem, self._used_names)

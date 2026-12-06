@@ -247,8 +247,10 @@ Open `http://<host>:8787/` in a browser. The same page lets you:
 - **Browse and name Conversations.** Every Conversation is listed; give any of
   them a name and it becomes that Conversation's Markdown filename. The name is
   stored as a Record in the log, so it survives a rebuild and a restart, and
-  rendering never overwrites it. Derived filenames keep non-ASCII (e.g. Chinese)
-  characters, so they stay readable.
+  rendering never overwrites it. Derived filenames start with the creation
+  time in Beijing time down to the minute (`YYYY-MM-DD_HHMM`, e.g.
+  `2026-11-27_1221-...`) and keep non-ASCII (e.g. Chinese) characters, so they
+  stay readable and sort chronologically.
 - **Preview a Conversation.** Click a Conversation (or its View button) to read
   its rendered content without leaving the page.
 - **Count tokens for a file.** Drop or upload a `.md`, `.txt`, `.json`, or

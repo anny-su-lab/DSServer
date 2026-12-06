@@ -205,8 +205,8 @@ async def test_save_numbers_colliding_names(config):
     assert len(entries) == 2
     assert {entry["title"] for entry in entries} == {"Same question"}
     names = {path.name for path in config.conversations_dir.glob("*.md")}
-    date = next(iter(names))[:10]
-    assert names == {f"{date}-same-question.md", f"{date}-same-question-2.md"}
+    stamp = next(iter(names))[:15]
+    assert names == {f"{stamp}-same-question.md", f"{stamp}-same-question-2.md"}
 
 
 async def test_regular_chat_still_names_from_the_first_user_message(config):
@@ -371,8 +371,8 @@ def test_save_after_chat_on_the_same_origin_numbers_two():
     records = [_stored_record(CHAT_KIND, msgs), _stored_record(SAVE_KIND, msgs)]
 
     assert _index_of(records) == {
-        "2026-10-20-same-question.md",
-        "2026-10-20-same-question-2.md",
+        "2026-10-20_2000-same-question.md",
+        "2026-10-20_2000-same-question-2.md",
     }
 
 
@@ -385,6 +385,6 @@ def test_chat_branch_after_save_on_the_same_origin_keeps_branch_suffix():
     ]
 
     assert _index_of(records) == {
-        "2026-10-20-same-question.md",
-        "2026-10-20-same-question-b2.md",
+        "2026-10-20_2000-same-question.md",
+        "2026-10-20_2000-same-question-b2.md",
     }

@@ -3,9 +3,37 @@ from __future__ import annotations
 import hashlib
 import json
 
-from dsserver.markdown import conversation_key
+from dsserver.markdown import ConversationIndex, beijing_stamp, conversation_key
 
 from .conftest import build_app, chat_response, client_for, conversation_files, sequence_handler
+
+
+def test_filename_stamp_is_beijing_time_to_the_minute():
+    assert beijing_stamp("2026-10-20T12:00:59+00:00") == "2026-10-20_2000"
+    assert beijing_stamp("2026-10-20T16:30:00Z") == "2026-10-21_0030"
+    assert beijing_stamp("") == ""
+
+
+def test_derived_filenames_separate_similar_titles_by_minute():
+    def record(ts: str, question: str) -> dict:
+        return {
+            "id": question,
+            "ts": ts,
+            "kind": "chat",
+            "request": {"messages": [{"role": "user", "content": question}], "model": "m"},
+            "response": {"message": {"role": "assistant", "content": "ok"}},
+        }
+
+    records = [
+        record("2026-10-20T12:00:00+00:00", "Same question"),
+        record("2026-10-20T12:01:00+00:00", "Same question?"),
+    ]
+    index = ConversationIndex.from_records(records)
+
+    assert {entry.filename for entry in index.conversations} == {
+        "2026-10-20_2000-same-question.md",
+        "2026-10-20_2001-same-question.md",
+    }
 
 
 def test_image_bytes_do_not_change_conversation_key():
