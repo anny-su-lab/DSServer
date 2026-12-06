@@ -71,3 +71,31 @@ slowest member, and every other member is already open by then.
 If Pool-level 429s appear while `source=upstream` quota errors do not, the local
 ceiling is the binding wall and the configured `tpm` is what to revisit — not
 Google's quota.
+
+## Reading a `[too-large]` 413
+
+A `[too-large] ... status=413 | source=local | dim=tpm` line means the request
+was refused on **size**, not on pacing: the estimated prompt on its own is
+larger than the per-model `tpm`, so no window can ever admit it and every retry
+is wasted. The Client receives `413` with `code=prompt_too_large` and **no**
+`retry-after` header, and the body names the estimate, the ceiling and the only
+real fix (compact the conversation). `Decision.permanent` carries this through
+from `RateLimiter.admit`; the Pool path reports it only when *every* member
+refused on size.
+
+Do not raise `tpm` to make one of these go away. The ceiling sits below Google's
+published limit on purpose (see `config-gemini.toml`), and a prompt this large
+is already past what the quota can serve: Google counts ~7-8% more than the
+local estimate, so a 235K estimate is a 250K+ real prompt. Compact instead.
+
+Before that, watch for the two console lines that announce the wall early:
+
+- `[warn] ctx=…/150k (162%)` — the conversation passed 80% of the smart zone
+  (`WARN_FRACTION`, shared with the markdown context block).
+- `[danger] est=… vs ceiling=…` — the estimate is within 10%
+  (`CONTEXT_DANGER_FRACTION`) of the ceiling; the next request is refused.
+
+Live confirmation, without touching production: run a second instance on the
+test port against a throwaway config whose `store_dir` has its own copy of
+`tokenizers/`, and post one oversized body. The test server otherwise shares
+`data/` with production (see `local-server.md`).

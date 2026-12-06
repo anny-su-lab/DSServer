@@ -23,6 +23,10 @@ class Decision:
     reason: str | None = None
     retry_after: int = 0
     limit: RateLimit | None = None
+    # True when no waiting can ever admit this request: the estimate on its own
+    # exceeds the ceiling. A retryable 429 here is a lie — the Client would
+    # retry forever (see `.scratch/gemini-multimodal/issues/05`).
+    permanent: bool = False
 
 
 @dataclass
@@ -64,6 +68,10 @@ class RateLimiter:
 
         limit = self._limits[key]
         events = self._bucket_events(key)
+        # Check size before the window: an oversized request is refused no
+        # matter how empty the bucket is, so waiting cannot help.
+        if input_tokens is not None and input_tokens > limit.tpm:
+            return Decision(False, "tpm", 0, limit, permanent=True)
         if len(events) + 1 > limit.rpm:
             retry_after = self._retry_after(events, self._clock(), input_tokens, limit)
             return Decision(False, "rpm", retry_after, limit)
@@ -95,6 +103,17 @@ class RateLimiter:
         events = self._bucket_events(key)
         return (limit.tpm - sum(value for _, value in events), limit.rpm - len(events))
 
+    def ceiling(self, model: str | None) -> int | None:
+        """The configured TPM ceiling for a model, or None if unconfigured.
+
+        Read-only, like `headroom`. Lets callers name the wall a request hit
+        without re-resolving the model themselves.
+        """
+        key = self.resolve_model(model, self._limits)
+        if key is None:
+            return None
+        return self._limits[key].tpm
+
     @staticmethod
     def _retry_after(
         events: deque[tuple[float, int]],
@@ -108,9 +127,13 @@ class RateLimiter:
         remaining events can still exceed the TPM ceiling. Walk the prefix of
         events that must leave, and take the first point where both the RPM and
         TPM checks would pass.
+        If no reachable moment fits the request, the caller has already been
+        told it is unadmittable (`Decision.permanent`); the empty-bucket and
+        exhausted-walk exits return a full window rather than a 1-second
+        tease, so a retry never spins against a wall that will not move.
         """
         if not events:
-            return 1
+            return math.ceil(WINDOW_SECONDS)
         need = input_tokens or 0
         total = sum(value for _, value in events)
         running = 0

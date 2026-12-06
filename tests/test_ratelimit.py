@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 
 import httpx
 
@@ -24,6 +25,34 @@ CHAT_RESPONSE = {
 
 def ok_handler(request: httpx.Request) -> httpx.Response:
     return streaming_response(200, json.dumps(CHAT_RESPONSE).encode())
+
+
+def test_request_above_ceiling_is_permanent_not_retryable():
+    """Waiting cannot fix an oversized prompt, so do not offer a retry_after.
+
+    Regression for 2026-12-04: an empty bucket plus a 235,317-token estimate
+    against a 230,000 ceiling returned retry_after=1, and the Client chased
+    that one-second tease forever.
+    """
+    limiter = RateLimiter({"m": RateLimit(rpm=10, tpm=230000)}, clock=lambda: 0.0)
+
+    denied = limiter.admit("m", 235317)
+    assert denied.allowed is False
+    assert denied.reason == "tpm"
+    assert denied.permanent is True
+    assert denied.retry_after == 0
+
+
+def test_empty_bucket_refusal_waits_a_full_window_not_one_second():
+    """An empty bucket must not be translated into a one-second tease.
+
+    The oversized case is caught earlier (`Decision.permanent`), so reaching
+    `_retry_after` with nothing in the window means the request can only be
+    admitted by a fresh window: say 60s, never 1s.
+    """
+    limiter = RateLimiter({"m": RateLimit(rpm=10, tpm=10)}, clock=lambda: 1000.0)
+    wait = limiter._retry_after(deque(), 1000.0, 50, RateLimit(rpm=10, tpm=10))
+    assert wait == 60
 
 
 def test_rpm_ceiling_blocks_further_requests(monkeypatch):

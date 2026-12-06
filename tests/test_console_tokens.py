@@ -97,3 +97,28 @@ async def test_console_prints_for_streaming(config, capsys):
     out = capsys.readouterr().out
     assert "prompt=5" in out
     assert "total=7" in out
+
+
+async def test_console_warns_when_context_passes_the_smart_zone(config, capsys):
+    config.smart_zone_tokens = 100000
+    app = build_app(config, _usage_handler(162000, 100))
+    async with client_for(app) as client:
+        await client.post(
+            "/chat/completions", json={"messages": [{"role": "user", "content": "Hi"}]}
+        )
+
+    out = capsys.readouterr().out
+    assert "[warn] ctx=162,000/100k (162%)" in out
+    assert "compact the conversation" in out
+
+
+async def test_console_is_quiet_below_the_smart_zone(config, capsys):
+    config.smart_zone_tokens = 100000
+    app = build_app(config, _usage_handler(40000, 100))
+    async with client_for(app) as client:
+        await client.post(
+            "/chat/completions", json={"messages": [{"role": "user", "content": "Hi"}]}
+        )
+
+    assert "[warn]" not in capsys.readouterr().out
+    assert "[warn]" not in capsys.readouterr().out

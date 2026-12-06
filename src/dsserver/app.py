@@ -35,6 +35,7 @@ from .epub import (
 )
 from .gui import INDEX_HTML
 from .markdown import (
+    WARN_FRACTION,
     Conversation,
     ConversationIndex,
     reply_text,
@@ -249,6 +250,11 @@ UPSTREAM_TIMEOUT = httpx.Timeout(600.0, connect=30.0)
 # wait visible. Kept as a constant so tests can shrink it.
 HEARTBEAT_INTERVAL = 5.0
 
+# How close an estimate may come to a model's TPM ceiling before the console
+# shouts. A request at or above the ceiling is already unadmittable; this is
+# the earlier warning, so the conversation can still be compacted in time.
+CONTEXT_DANGER_FRACTION = 0.9
+
 SAVE_PATH = "/save/chat/completions"
 SAVE_ALIAS_PATH = "/save"
 SAVE_MARKER = "saved"
@@ -270,6 +276,32 @@ def _rate_limit_error(decision: Decision) -> dict[str, Any]:
             "type": "rate_limit_error",
             "code": reason,
             "retry_after": decision.retry_after,
+        }
+    }
+
+
+def _request_too_large_error(
+    estimated_input: int | None, ceiling: int, model: str | None
+) -> dict[str, Any]:
+    """Explain an unadmittable request instead of pretending a retry will help.
+
+    A prompt larger than the per-model TPM ceiling is refused by every window,
+    so a 429 with a ``retry_after`` would loop the Client forever. This is a
+    size problem, not a pacing problem: the only fix is a smaller prompt, so
+    say that in the body the Client actually shows its user.
+    """
+    size = f"{estimated_input:,} tokens" if estimated_input is not None else "too many tokens"
+    return {
+        "error": {
+            "message": (
+                f"DSServer context too large: this request is ~{size}, above the "
+                f"{ceiling:,} tokens/min ceiling for {model}. Waiting will not help — "
+                "compact the conversation (or start a new one) and resend."
+            ),
+            "type": "invalid_request_error",
+            "code": "prompt_too_large",
+            "estimated_input_tokens": estimated_input,
+            "ceiling_tokens": ceiling,
         }
     }
 
@@ -526,6 +558,39 @@ def create_app(
         if latency is not None:
             parts.append(f"{latency}ms")
         print(" | ".join(parts), flush=True)
+        warn_context_size(prompt, estimated, resolved or request.get("model") or "")
+
+    def warn_context_size(
+        prompt: int | None, estimated: int | None, model: str
+    ) -> None:
+        """Say out loud when a conversation is heading for a wall.
+
+        Both walls are silent until they hit: the smart zone is only a label
+        in the markdown, and the TPM ceiling only surfaces as a rejection on
+        the *next* request. Because the next request repeats the same
+        conversation, a prompt that is already close is a promise of an
+        upcoming refusal — so warn while a smaller prompt can still be sent.
+        """
+        if prompt is None:
+            return
+        percent = smart_zone_percent(prompt, config.smart_zone_tokens)
+        if percent is not None and percent >= WARN_FRACTION * 100:
+            limit_label = smart_zone_limit_label(config.smart_zone_tokens)
+            print(
+                f"[warn] ctx={prompt:,}/{limit_label} ({percent}%) | "
+                f"past the {WARN_FRACTION:.0%} mark of the smart zone | "
+                "compact the conversation before it outgrows the request budget",
+                flush=True,
+            )
+        ceiling = limiter.ceiling(model)
+        size = estimated if estimated is not None else prompt
+        if ceiling and size and size >= ceiling * CONTEXT_DANGER_FRACTION:
+            print(
+                f"[danger] est={size:,} vs ceiling={ceiling:,} for {model} | "
+                "the next request will be refused as too large; "
+                "compact the conversation or start a new one",
+                flush=True,
+            )
 
     def log_failure(
         status: int,
@@ -542,9 +607,13 @@ def create_app(
         model = chat_request.model if chat_request is not None else "?"
         if resolved_model and resolved_model != model:
             model = f"{model}->{resolved_model}"
+        # A 413 is not a wall to wait out: it is a prompt that no window can
+        # ever fit. Tag it apart from `[failure]` so it cannot be mistaken for
+        # the retryable 429 that used to fill the log.
+        tag = "too-large" if status == 413 else "failure"
         import datetime
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        tag_str = f"[failure] {timestamp} {model}"
+        tag_str = f"[{tag}] {timestamp} {model}"
         parts = [tag_str, f"status={status}", f"source={source}"]
         if dimension is not None:
             parts.append(f"dim={dimension}")
@@ -1263,15 +1332,47 @@ def create_app(
                         "model": candidate,
                         "reason": decision.reason,
                         "retry_after": decision.retry_after,
+                        "permanent": decision.permanent,
                     })
                     tried = tried | {candidate}
                 if not selected:
+                    # A member that refused on size can never admit this
+                    # request; only a retryable wall is worth reporting as a
+                    # wait. If every member refused on size, waiting is a dead
+                    # end and the Client must be told to shrink the prompt.
+                    if attempts and all(a["permanent"] for a in attempts):
+                        ceiling = max(
+                            (limiter.ceiling(a["model"]) or 0) for a in attempts
+                        )
+                        payload = _request_too_large_error(
+                            estimated_input, ceiling, requested_model
+                        )
+                        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                        routing_meta["pool_attempts"] = attempts
+                        await record_failure(
+                            request,
+                            chat_request,
+                            413,
+                            raw,
+                            0,
+                            source="local",
+                            dimension="tpm",
+                            estimated_input_tokens=estimated_input,
+                            meta_extra=routing_meta,
+                        )
+                        return JSONResponse(payload, status_code=413)
                     # Every member is behind a local wall. Report the shortest
                     # wait: that is the earliest moment at least one member can
                     # admit, so the Client's retry has somewhere to land. The
                     # longest wait would idle until the slowest member clears.
-                    retry_after = min((a["retry_after"] for a in attempts), default=60)
-                    reason = attempts[-1]["reason"] if attempts else "rpm"
+                    retry_after = min(
+                        (a["retry_after"] for a in attempts if not a["permanent"]),
+                        default=60,
+                    )
+                    reason = next(
+                        (a["reason"] for a in reversed(attempts) if not a["permanent"]),
+                        "rpm",
+                    )
                     payload = _rate_limit_error(
                         Decision(False, reason, retry_after, None)
                     )
@@ -1306,6 +1407,26 @@ def create_app(
             else:
                 decision = limiter.admit(requested_model, estimated_input)
                 if not decision.allowed:
+                    if decision.permanent:
+                        # No window can fit this prompt: report a size error
+                        # rather than a retryable 429 the Client will chase.
+                        payload = _request_too_large_error(
+                            estimated_input,
+                            decision.limit.tpm if decision.limit else 0,
+                            requested_model,
+                        )
+                        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                        await record_failure(
+                            request,
+                            chat_request,
+                            413,
+                            raw,
+                            0,
+                            source="local",
+                            dimension="tpm",
+                            estimated_input_tokens=estimated_input,
+                        )
+                        return JSONResponse(payload, status_code=413)
                     payload = _rate_limit_error(decision)
                     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                     await record_failure(
