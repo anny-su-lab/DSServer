@@ -26,6 +26,11 @@ endpoint's streaming/non-streaming difference is not visible from the code.
 
 Diagnosing a Gemini 429 or a token-estimate gap: see `docs/agents/gemini-admission.md`.
 
+A WorkBuddy model shows "thinking off" or reverts to off after switching models
+while the Bridge looks healthy: see `docs/agents/workbuddy-thinking-toggle.md`.
+The cause is usually a stale client snapshot, not the Bridge — do not send paid
+upstream test requests to investigate.
+
 ## Agent skills
 
 ### Issue tracker

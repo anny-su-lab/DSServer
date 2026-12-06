@@ -186,10 +186,13 @@ async def test_all_members_blocked_returns_pool_level_429(tmp_path):
         },
         clock=lambda: 0.0,
     )
-    # An estimate larger than every member's remaining TPM: each member is
-    # tried once, all are rejected locally, and the Client gets one pool-level
-    # 429 with both attempts recorded.
-    app = make_app(config, handler, counter=FixedCounter(150000), limiter=limiter)
+    # An estimate larger than every member's remaining TPM (but still under
+    # each member's ceiling): each member is tried once, all are rejected
+    # locally, and the Client gets one pool-level 429 with both attempts
+    # recorded. A retryable wall, not a permanent one.
+    limiter.admit("gemini-3.6-flash", 100000)
+    limiter.admit("gemini-3.8-flash", 100000)
+    app = make_app(config, handler, counter=FixedCounter(100000), limiter=limiter)
     async with client_for(app) as client:
         response = await client.post(
             "/v1beta/openai/chat/completions", json=chat_body("pool:gemini-3-flash")
@@ -199,6 +202,44 @@ async def test_all_members_blocked_returns_pool_level_429(tmp_path):
     failures = [r for r in read_records(config) if r["kind"] == "failure"]
     assert len(failures) == 1
     assert len(failures[0]["meta"]["pool_attempts"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_oversized_request_is_refused_as_too_large_not_429(tmp_path, capsys):
+    """A prompt above the ceiling fits no window, so waiting is a lie.
+
+    Regression for 2026-12-04: a 242k-token conversation hit the 230k TPM
+    ceiling on every member, each refusal reporting retry_after=1, and the
+    Client retried forever while the log filled with `dim=tpm | retry_after=1s`.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("should not reach upstream")
+
+    config = make_config(tmp_path)
+    limiter = RateLimiter(
+        {
+            "gemini-3.6-flash": RateLimit(rpm=4, tpm=230000),
+            "gemini-3.8-flash": RateLimit(rpm=4, tpm=230000),
+        },
+        clock=lambda: 0.0,
+    )
+    app = make_app(config, handler, counter=FixedCounter(150000), limiter=limiter)
+    async with client_for(app) as client:
+        response = await client.post(
+            "/v1beta/openai/chat/completions", json=chat_body("pool:gemini-3-flash")
+        )
+
+    assert response.status_code == 413
+    assert "retry-after" not in response.headers
+    error = response.json()["error"]
+    assert error["code"] == "prompt_too_large"
+    assert error["ceiling_tokens"] == 230000
+    assert "compact the conversation" in error["message"]
+    failure = next(r for r in read_records(config) if r["kind"] == "failure")
+    assert failure["response"]["status"] == 413
+    assert all(a["permanent"] for a in failure["meta"]["pool_attempts"])
+    assert "[too-large]" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio

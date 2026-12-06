@@ -79,6 +79,18 @@ function Write-Line([string]$line) {
         $model = $modelMatch.Groups[2].Value.TrimEnd()
         $rest = $modelMatch.Groups[3].Value
         if ($useBg) {
+            Write-Host $prefix -ForegroundColor $color -BackgroundColor 'Black' -NoNewline
+            Write-Host $model -ForegroundColor 'Cyan' -BackgroundColor 'Black' -NoNewline
+            Write-Host $rest -ForegroundColor $color -BackgroundColor 'Black'
+        } else {
+            Write-Host $prefix -ForegroundColor $color -NoNewline
+            Write-Host $model -ForegroundColor 'Cyan' -NoNewline
+            Write-Host $rest -ForegroundColor $color
+        }
+        return
+    }
+
+    if ($useBg) {
         Write-Host $line -ForegroundColor $color -BackgroundColor 'Black'
     } else {
         Write-Host $line -ForegroundColor $color
