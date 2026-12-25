@@ -47,6 +47,7 @@ def test_thinking_level_mapping():
     assert thinking_level_for("low") == "low"
     assert thinking_level_for("minimal") == "low"
     assert thinking_level_for("xhigh", "gemini-4-hydrogen") == "xhigh"
+    assert thinking_level_for("xhigh", "gemini-4-helium") == "xhigh"
     assert thinking_level_for("xhigh", "gemini-3-flash") == "high"
     assert thinking_level_for(None) == "medium"
 

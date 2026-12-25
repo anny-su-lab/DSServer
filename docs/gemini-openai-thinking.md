@@ -34,7 +34,7 @@ re-run a dozen live calls (some of which hit 503/timeout) to rediscover it.
 | `low` | `low` | |
 | `medium` | `medium` | |
 | `high` | `high` | |
-| `xhigh` | `xhigh` on `gemini-4-hydrogen`, else `high` | only that model accepts it |
+| `xhigh` | `xhigh` on `gemini-4-hydrogen` / `gemini-4-helium`, else `high` | only those models accept it |
 | `none` | *not converted* | passed through; some models (3-flash-preview, 4-hydrogen) accept it, 3.5-flash-lite returns 400 — a model difference, not a Bridge bug |
 | absent | *not converted* | native stream; the default session must not pay conversion latency or a downgraded level |
 

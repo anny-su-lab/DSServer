@@ -61,7 +61,9 @@ async def test_deletion_survives_a_restart(config):
     build_app(config, sequence_handler([]))
 
     names = [path.name for path in conversation_files(config)]
-    assert not any("2-2" in name for name in names)
+    # Match the title slug, not "2-2": the Beijing date prefix (e.g.
+    # 2026-12-25) can itself contain "2-2" and make this assertion a false positive.
+    assert not any("what-is-2-2" in name for name in names)
     assert len(names) == 1
 
 

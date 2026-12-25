@@ -41,6 +41,13 @@ tpm = 230000
 rpm = 4
 tpm = 230000
 
+# Gemini Helium: same 5 RPM / 250K TPM / 20 RPD free-tier class as Hydrogen
+# (verified live 2026-12-23: gemini-4-helium answered 200 on stream,
+# non-stream, thinking medium/xhigh; the gemini-helium alias 503/times out).
+[rate_limits."gemini-4-helium"]
+rpm = 4
+tpm = 230000
+
 [rate_limits."gemini-3-flash-preview"]
 rpm = 4
 tpm = 230000

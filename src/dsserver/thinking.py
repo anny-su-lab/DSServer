@@ -26,8 +26,8 @@ THOUGHT_CLOSE = "</thought>"
 
 # Google's OpenAI compatibility maps reasoning_effort to thinking_level.
 # "minimal" is not accepted by every Gemini model, so it is lowered to "low";
-# "xhigh" is only valid for gemini-4-hydrogen and is likewise lowered unless
-# the model is known to support it.
+# "xhigh" is only valid for gemini-4-hydrogen / gemini-4-helium and is
+# likewise lowered unless the model is known to support it.
 _LEVEL_BY_EFFORT: dict[str, str] = {
     "minimal": "low",
     "low": "low",
@@ -46,7 +46,12 @@ def thinking_level_for(effort: Any, model: Any = None) -> str:
     level = _LEVEL_BY_EFFORT.get(effort.strip().lower())
     if level is None:
         return DEFAULT_LEVEL
-    if level == "high" and effort.strip().lower() == "xhigh" and isinstance(model, str) and "hydrogen" in model:
+    if (
+        level == "high"
+        and effort.strip().lower() == "xhigh"
+        and isinstance(model, str)
+        and ("hydrogen" in model or "helium" in model)
+    ):
         return "xhigh"
     return level
 
