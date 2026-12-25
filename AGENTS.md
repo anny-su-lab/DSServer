@@ -1,5 +1,12 @@
 # DSServer — Agent Guide
 
+## Conversation title
+
+- Every new session/task in this workspace opens with a title beginning `💛🛰️`: `💛` is the status bit (unfinished), `🛰️` is the DSServer project marker.
+- At the start of a session, rename it via `workbuddy_app_set_conversation_title` to `💛🛰️ <topic>` (12–30 characters, summarizing this session; do not copy the whole prompt).
+- The status bit is manually controlled by the user (she may switch `💛` to `✅️` once satisfied); the model must not change it on its own. The hook checks only that the second emoji is `🛰️` (`~/.workbuddy/title_guard.py`, rules in `~/.workbuddy/title-guard-rules.json`).
+- If the title guard fires, rename the title before replying.
+
 ## Read first
 
 Orient yourself before starting work:
