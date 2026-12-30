@@ -204,7 +204,12 @@ tokenizer over message text and tool definitions, plus a fixed allowance per
 image part, so the ceilings leave a deliberate margin. The `retry-after` value
 is the real wait until the rolling window can admit the request. Two opt-in
 pools are configured: `pool:gemini-3-flash` (3.6 / 3.8 / 3-flash-preview) and
-`pool:gemini-3-flash-lite` (3.5 / 3.1 Flash-Lite). Its test port is 8790, so no
+`pool:gemini-3-flash-lite` (3.5 / 3.1 Flash-Lite). Each Pool is also reachable
+as **`sticky-pool:<name>`**: the first turn balances normally, then later turns
+of the same Conversation reuse the member that last answered — the binding is
+derived from the Facts Store, so it survives a restart, and it still yields to
+a Cooldown or a local rate wall (ADR 0013). Plain `pool:` keeps balancing on
+every Request. Its test port is 8790, so no
 port is shared with the DeepSeek instance (8787 / 8789).
 
 To use it, point a Client's Gemini endpoint at

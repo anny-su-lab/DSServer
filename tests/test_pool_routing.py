@@ -482,3 +482,235 @@ async def test_heartbeat_ends_cleanly_when_send_raises(tmp_path, capsys, monkeyp
     await asyncio.sleep(0.05)
     # The cancelled pulse must not keep printing once the request is answered.
     assert "[wait]" not in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_sticky_pool_is_sticky_per_conversation(tmp_path, capsys):
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return ok_response(request)
+
+    config = make_config(tmp_path)
+    app = make_app(config, handler)
+    async with client_for(app) as client:
+        # First turn, conversation key is same for both
+        body = {
+            "model": "sticky-pool:gemini-3-flash",
+            "messages": [{"role": "system", "content": "persona"}, {"role": "user", "content": "hi"}]
+        }
+        await client.post("/v1beta/openai/chat/completions", json=body)
+        await client.post("/v1beta/openai/chat/completions", json=body)
+
+    # Both turned to the same model
+    assert len(set(calls)) == 1
+    assert calls[0] in {"gemini-3.6-flash", "gemini-3.8-flash"}
+    
+    out = capsys.readouterr().out
+    assert "[sticky]" in out
+    assert "reused" in out
+
+
+def sticky_body(user: str, model: str = "sticky-pool:gemini-3-flash") -> dict[str, Any]:
+    return {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "persona"},
+            {"role": "user", "content": user},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_plain_pool_still_rebalances_on_every_turn(tmp_path):
+    """The original `pool:` contract is untouched by sticky-pool (ADR 0013).
+
+    Two turns of the same Conversation must be free to land on different
+    members: the first pick raises that member's RPD, so the next request
+    balances onto the sibling. Only `sticky-pool:` opts into reuse.
+    """
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return ok_response(request)
+
+    config = make_config(tmp_path)
+    app = make_app(config, handler)
+    body = {
+        "model": "pool:gemini-3-flash",
+        "messages": [
+            {"role": "system", "content": "persona"},
+            {"role": "user", "content": "same conversation"},
+        ],
+    }
+    async with client_for(app) as client:
+        await client.post("/v1beta/openai/chat/completions", json=body)
+        await client.post("/v1beta/openai/chat/completions", json=body)
+
+    assert calls == ["gemini-3.6-flash", "gemini-3.8-flash"], (
+        "plain pool must keep rotating by RPD; it must not inherit sticky bindings"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sticky_and_plain_pool_share_the_same_table(tmp_path):
+    """`sticky-pool:x` and `pool:x` address one Pool; only the policy differs."""
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return ok_response(request)
+
+    config = make_config(tmp_path)
+    app = make_app(config, handler)
+    async with client_for(app) as client:
+        await client.post(
+            "/v1beta/openai/chat/completions", json=sticky_body("same")
+        )
+        await client.post(
+            "/v1beta/openai/chat/completions",
+            json={**sticky_body("same"), "model": "pool:gemini-3-flash"},
+        )
+
+    # Both resolved to members of the one `gemini-3-flash` Pool.
+    assert set(calls) <= {"gemini-3.6-flash", "gemini-3.8-flash"}
+
+
+@pytest.mark.asyncio
+async def test_sticky_pool_binds_independently_per_conversation(tmp_path):
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return ok_response(request)
+
+    config = make_config(tmp_path)
+    app = make_app(config, handler)
+    async with client_for(app) as client:
+        # Two different Conversations: the first balances onto whichever is
+        # freest; the second sees a different RPD count and may take the other.
+        await client.post("/v1beta/openai/chat/completions", json=sticky_body("first"))
+        await client.post("/v1beta/openai/chat/completions", json=sticky_body("first"))
+        await client.post("/v1beta/openai/chat/completions", json=sticky_body("second"))
+        await client.post("/v1beta/openai/chat/completions", json=sticky_body("second"))
+
+    # Each Conversation is internally stable...
+    assert calls[0] == calls[1]
+    assert calls[2] == calls[3]
+    # ...and the two were free to land on different members.
+    assert calls[0] != calls[2]
+
+
+@pytest.mark.asyncio
+async def test_sticky_pool_drifts_when_its_member_refuses(tmp_path):
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "gemini-3.6-flash" and calls.count("gemini-3.6-flash") == 2:
+            payload = {"error": {"message": "high demand"}}
+            return streaming_response(503, json.dumps(payload).encode())
+        return ok_response(request)
+
+    config = make_config(tmp_path)
+    # 3.8 is the busier sibling, so 3.6 is picked first and becomes sticky.
+    limiter = RateLimiter(
+        {
+            "gemini-3.6-flash": RateLimit(rpm=4, tpm=230000),
+            "gemini-3.8-flash": RateLimit(rpm=4, tpm=230000),
+        },
+        clock=lambda: 0.0,
+    )
+    limiter.admit("gemini-3.8-flash", 200000)
+    cooling = Cooldown(60, clock=lambda: 0.0)
+    app = make_app(config, handler, limiter=limiter, cooldown=cooling)
+    async with client_for(app) as client:
+        first = await client.post("/v1beta/openai/chat/completions", json=sticky_body("same"))
+        second = await client.post("/v1beta/openai/chat/completions", json=sticky_body("same"))
+        third = await client.post("/v1beta/openai/chat/completions", json=sticky_body("same"))
+
+    assert first.status_code == 200
+    assert calls[:2] == ["gemini-3.6-flash", "gemini-3.6-flash"], (
+        "the second turn must reuse the first model even though its RPD rose"
+    )
+    assert second.status_code == 503
+    assert third.status_code == 200
+    assert calls[2] == "gemini-3.8-flash", (
+        "a cooled sticky member must yield to a fresh sibling for the next turn"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sticky_pool_drifts_when_its_member_is_behind_a_local_wall(tmp_path):
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return ok_response(request)
+
+    config = make_config(tmp_path)
+    limiter = RateLimiter(
+        {
+            "gemini-3.6-flash": RateLimit(rpm=4, tpm=230000),
+            "gemini-3.8-flash": RateLimit(rpm=4, tpm=230000),
+        },
+        clock=lambda: 0.0,
+    )
+    limiter.admit("gemini-3.8-flash", 200000)
+    app = make_app(config, handler, limiter=limiter)
+    async with client_for(app) as client:
+        await client.post("/v1beta/openai/chat/completions", json=sticky_body("same"))
+        # Fill the sticky member's remaining TPM: the next turn cannot admit it.
+        remaining = limiter.headroom("gemini-3.6-flash")[0]
+        limiter.admit("gemini-3.6-flash", remaining)
+        response = await client.post(
+            "/v1beta/openai/chat/completions", json=sticky_body("same")
+        )
+
+    assert response.status_code == 200
+    assert calls == ["gemini-3.6-flash", "gemini-3.8-flash"]
+
+
+@pytest.mark.asyncio
+async def test_sticky_pool_restores_its_binding_after_a_restart(tmp_path):
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return ok_response(request)
+
+    config = make_config(tmp_path)
+    first_app = make_app(config, handler)
+    async with client_for(first_app) as client:
+        await client.post("/v1beta/openai/chat/completions", json=sticky_body("same"))
+    chosen = calls[0]
+
+    # A fresh app over the same Facts Store must recall the binding.
+    second_app = make_app(config, handler)
+    async with client_for(second_app) as client:
+        response = await client.post(
+            "/v1beta/openai/chat/completions", json=sticky_body("same")
+        )
+
+    assert response.status_code == 200
+    assert calls[1] == chosen, "the seeded binding must survive an app restart"
+
+
+@pytest.mark.asyncio
+async def test_unknown_sticky_pool_is_rejected_locally(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("should not reach upstream")
+
+    config = make_config(tmp_path)
+    app = make_app(config, handler)
+    async with client_for(app) as client:
+        response = await client.post(
+            "/v1beta/openai/chat/completions",
+            json=chat_body("sticky-pool:does-not-exist"),
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "unknown_pool"

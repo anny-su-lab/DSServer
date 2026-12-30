@@ -72,6 +72,34 @@ If Pool-level 429s appear while `source=upstream` quota errors do not, the local
 ceiling is the binding wall and the configured `tpm` is what to revisit — not
 Google's quota.
 
+## Reading a `[sticky]` line
+
+A `sticky-pool:<name>` request prints
+`[sticky] HH:MM:SS <model> | conv=<key8> | new|reused|drift`. `new` means the
+Conversation had no binding yet and balanced normally; `reused` means it kept
+the member that last answered it; `drift` means the preferred member was cooling
+or behind a local wall, so a sibling answered and the binding followed it
+(ADR 0013). The same value is persisted in `meta.sticky` on the chat Record, so
+a run can be audited without the console. A `[sticky]` line missing while the
+Client asked for `sticky-pool:` means no successful chat Record exists yet for
+that Conversation key.
+
+## Reading a bare 400 `INVALID_ARGUMENT`
+
+`400 INVALID_ARGUMENT: Request contains an invalid argument.` with no detail is
+not a quota or size problem. Google's OpenAI-compatible endpoint rejects the
+whole request when any assistant `tool_calls[*].function.arguments` string is
+JSON with a **repeated object key** — WorkBuddy has produced this on `Agent`
+calls (two `"description"` fields) after a model switch mid-conversation.
+
+Set `dedupe_tool_arguments = true` on the Gemini instance
+(`config-gemini.toml`, off by default for the transparent DeepSeek proxy):
+`toolargs.py::dedupe_tool_call_arguments` reserialises only argument strings
+containing a duplicate key, keeping the last value, and leaves all other
+requests byte-for-byte untouched. On the DeepSeek instance the repair pass
+does not run, so an empty 400 on 8787 still means another model wrote the
+history.
+
 ## Reading a `[too-large]` 413
 
 A `[too-large] ... status=413 | source=local | dim=tpm` line means the request

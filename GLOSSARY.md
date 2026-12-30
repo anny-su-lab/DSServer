@@ -109,8 +109,12 @@ An opaque token emitted by the Upstream alongside a thought or tool call, which 
 _Avoid_: reasoning content, thought token；推理内容
 
 **Model Pool**（模型组）:
-A named, configurable set of real models within one family and tier, addressed by a single virtual model name. The Client selects either a real model — forwarded transparently, giving a strictly sticky Conversation — or a Pool, in which case the Bridge picks and may **drift** between pool members as quotas shift. Membership is constrained to one family and tier so that drifting never crosses a thought-signature compatibility boundary.
+A named, configurable set of real models within one family and tier, addressed by a single virtual model name. The Client selects either a real model — forwarded transparently, giving a strictly sticky Conversation — or a Pool, in which case the Bridge picks and may **drift** between pool members as quotas shift. Membership is constrained to one family and tier so that drifting never crosses a thought-signature compatibility boundary. Addressed as `pool:<name>` (rebalance every Request) or `sticky-pool:<name>` (keep the last successful member per Conversation, ADR 0013).
 _Avoid_: model group, virtual model, fallback chain；模型组、虚拟模型
+
+**Sticky Pool**（粘性模型组）:
+The `sticky-pool:<name>` form of a Model Pool. The first turn balances normally; later turns of the same Conversation prefer the member that last answered it successfully, even when a sibling has lower RPD. The binding is derived from the Facts Store rather than held in a new state file, so it survives a restart. It is a priority, not a lock: a cooling member (ADR 0011) or one behind a local Rate Limit still yields to a sibling, and the binding follows that sibling after it answers.
+_Avoid_: sticky session, affinity, pin；粘性会话、亲和
 
 **Quota**（上游配额）:
 The Upstream's allowance for a single model, expressed as RPM, TPM, and RPD. Quotas are counted **per model**, independently — different models under the same account do not share one pool. RPD resets at **16:00 Beijing time** (midnight Pacific Time); the Bridge's local RPD day uses the same 16:00–15:59:59 CST boundary. Google charges RPD for a Request that reaches it **even when the answer is a 429/5xx**; the Bridge's local estimate therefore counts both completed chats and upstream refusals, but not local admission walls, transport failures where no HTTP response landed, or 400/401/403 client errors (ADR 0011). Enforced by the Upstream; the Bridge can only observe it indirectly, through refusals and reported Usage. Distinct from a Rate Limit, which is the Bridge's own local and self-imposed check.

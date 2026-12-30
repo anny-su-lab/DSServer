@@ -3,14 +3,16 @@ from __future__ import annotations
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from .models import CHAT_KIND, FAILURE_KIND
 from .ratelimit import RateLimiter
 
 POOL_PREFIX = "pool:"
+STICKY_POOL_PREFIX = "sticky-pool:"
+_VIRTUAL_PREFIXES = (POOL_PREFIX, STICKY_POOL_PREFIX)
 _FAMILY = re.compile(r"gemini-(\d+)")
 _LITE = "flash-lite"
 _FLASH = "flash"
@@ -81,7 +83,7 @@ def parse_pools(value: object, rate_limits: Mapping[str, Any]) -> dict[str, Mode
     pools: dict[str, ModelPool] = {}
     for name, raw in value.items():
         pool_name = str(name)
-        if not pool_name or pool_name.startswith(POOL_PREFIX):
+        if not pool_name or any(pool_name.startswith(prefix) for prefix in _VIRTUAL_PREFIXES):
             raise PoolConfigError(f"invalid pool name: {pool_name!r}")
         if not isinstance(raw, dict):
             raise PoolConfigError(f"pool {pool_name!r} must be a table")
@@ -92,7 +94,7 @@ def parse_pools(value: object, rate_limits: Mapping[str, Any]) -> dict[str, Mode
         if len(set(names)) != len(names):
             raise PoolConfigError(f"pool {pool_name!r} has duplicate members")
         for member in names:
-            if member.startswith(POOL_PREFIX):
+            if any(member.startswith(prefix) for prefix in _VIRTUAL_PREFIXES):
                 raise PoolConfigError(f"pool {pool_name!r} member cannot be a pool: {member!r}")
             if member not in rate_limits:
                 raise PoolConfigError(
@@ -113,15 +115,35 @@ def parse_pools(value: object, rate_limits: Mapping[str, Any]) -> dict[str, Mode
     return pools
 
 
+def _virtual_prefix(model: str | None) -> str | None:
+    """Return the recognised virtual-model prefix, if any.
+
+    Both `pool:` and `sticky-pool:` address the same `[pools]` table; they
+    differ only in how a member is preferred across Requests (ADR 0013).
+    """
+    if not isinstance(model, str):
+        return None
+    for prefix in _VIRTUAL_PREFIXES:
+        if model.startswith(prefix):
+            return prefix
+    return None
+
+
 def is_pool_name(model: str | None) -> bool:
-    return isinstance(model, str) and model.startswith(POOL_PREFIX)
+    """True for either virtual name; `sticky-pool:` is a Pool too (ADR 0013)."""
+    return _virtual_prefix(model) is not None
+
+
+def is_sticky_pool_name(model: str | None) -> bool:
+    return isinstance(model, str) and model.startswith(STICKY_POOL_PREFIX)
 
 
 def pool_for(model: str | None, pools: Mapping[str, ModelPool]) -> ModelPool | None:
-    if not is_pool_name(model):
+    prefix = _virtual_prefix(model)
+    if prefix is None:
         return None
     assert model is not None
-    return pools.get(model[len(POOL_PREFIX):])
+    return pools.get(model[len(prefix):])
 
 
 def _day_key(ts: str) -> str:
@@ -257,6 +279,55 @@ class Cooldown:
         return True
 
 
+@dataclass
+class Sticky:
+    """Bindings of Conversation keys to last-successful-model."""
+    _binds: dict[str, str] = field(default_factory=dict)
+
+    def bind(self, conv_key: str, pool_name: str, model: str) -> None:
+        self._binds[f"{conv_key}:{pool_name}"] = model
+
+    def get(self, conv_key: str, pool_name: str) -> str | None:
+        return self._binds.get(f"{conv_key}:{pool_name}")
+
+    def unbind(self, conv_key: str, pool_name: str) -> None:
+        self._binds.pop(f"{conv_key}:{pool_name}", None)
+
+    def seed(
+        self,
+        records: Sequence[dict[str, Any]],
+        pools: Mapping[str, ModelPool],
+        key_of: Callable[[list[dict[str, Any]]], str],
+    ) -> None:
+        """Warm up sticky bindings from the Facts Store.
+
+        `key_of` is the renderer's `conversation_key`: the same function the
+        live routing path uses, so a seeded binding matches a fresh lookup.
+        """
+        # Scan backward: most recent chat Record that succeeded is the one we want.
+        seen: set[tuple[str, str]] = set()
+        for record in reversed(records):
+            if record.get("kind") != CHAT_KIND:
+                continue
+            meta = record.get("meta") or {}
+            requested = meta.get("requested_model")
+            resolved = meta.get("resolved_model")
+            if meta.get("interrupted") or meta.get("rpd_exempt"):
+                continue
+            if not isinstance(requested, str) or not is_sticky_pool_name(requested):
+                continue
+            if not isinstance(resolved, str):
+                continue
+            pool = pool_for(requested, pools)
+            if pool is None or resolved not in pool.members:
+                continue
+            key = key_of(record.get("request", {}).get("messages", []))
+            if (key, requested) in seen:
+                continue
+            seen.add((key, requested))
+            self.bind(key, requested, resolved)
+
+
 def choose_member(
     pool: ModelPool,
     limiter: RateLimiter,
@@ -264,6 +335,9 @@ def choose_member(
     *,
     exclude: frozenset[str] = frozenset(),
     cooling: Cooldown | None = None,
+    sticky: Sticky | None = None,
+    conv_key: str | None = None,
+    sticky_name: str | None = None,
 ) -> str | None:
     """Pick the member with the lowest same-day RPD, then most TPM/RPM headroom.
 
@@ -273,10 +347,20 @@ def choose_member(
     A Cooling member is ranked last rather than removed: a Pool whose members
     are *all* cooling must still attempt one of them, or the Bridge would turn
     a temporary upstream wobble into its own hard refusal.
+
+    `sticky`/`conv_key` add the last-successful member of this Conversation as
+    a priority between Cooling and RPD (ADR 0013): it outranks a less-loaded
+    sibling but never a Cooling one.
     """
     eligible = [m for m in pool.members if m not in exclude]
     if not eligible:
         return None
+
+    preferred: str | None = None
+    if sticky is not None and conv_key is not None:
+        preferred = sticky.get(conv_key, sticky_name or pool.virtual_name)
+        if preferred not in pool.members:
+            preferred = None
 
     # Lowest RPD first; among ties prefer most TPM headroom, then RPM, then the
     # pool's configured order (stable via the enumerate index). A cooling
@@ -285,6 +369,7 @@ def choose_member(
         enumerate(eligible),
         key=lambda pair: (
             cooling is not None and cooling.active(pair[1]),
+            preferred != pair[1],
             counts[pair[1]],
             -limiter.headroom(pair[1])[0],
             -limiter.headroom(pair[1])[1],

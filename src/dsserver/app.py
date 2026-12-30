@@ -38,6 +38,7 @@ from .markdown import (
     WARN_FRACTION,
     Conversation,
     ConversationIndex,
+    conversation_key,
     reply_text,
     render_conversation,
     smart_zone_limit_label,
@@ -64,15 +65,18 @@ from .pool import (
     COOLABLE_STATUSES,
     Cooldown,
     is_pool_name,
+    is_sticky_pool_name,
     pool_for,
     rewrite_model,
     rpd_counts,
     choose_member,
+    Sticky,
 )
 from .ratelimit import Decision, RateLimiter
 from .store import Store
 from .stream import StreamResult, tee_sse
 from .thinking import completion_to_sse, inject_thinking
+from .toolargs import dedupe_tool_call_arguments
 from .tokens import (
     MAX_UPLOAD_BYTES,
     Counter,
@@ -462,19 +466,22 @@ def create_app(
     token_counter: Counter | None = None,
     rate_limiter: RateLimiter | None = None,
     cooldown: Cooldown | None = None,
+    sticky: Sticky | None = None,
     *,
     enable_disconnect_watch: bool = True,
 ) -> FastAPI:
     counter = token_counter if token_counter is not None else TokenCounter(config.tokenizer_dir)
     limiter = rate_limiter if rate_limiter is not None else RateLimiter(config.rate_limits)
     cooling = cooldown if cooldown is not None else Cooldown(config.cooldown_seconds)
+    sticky = sticky if sticky is not None else Sticky()
+    store = Store(config.log_path)
+    sticky.seed(store.records, config.pools, conversation_key)
     client = httpx.AsyncClient(
         base_url=config.upstream_base_url,
         transport=upstream_transport,
         timeout=UPSTREAM_TIMEOUT,
         headers={"accept-encoding": "identity"},
     )
-    store = Store(config.log_path)
     registry = ActiveRequestRegistry()
     index = ConversationIndex.from_records(store.records)
     write_conversations_dir(config, index.conversations)
@@ -654,8 +661,41 @@ def create_app(
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         print(f"[cool] {timestamp} {model} | status={status} | {cooling.seconds:g}s", flush=True)
 
+    def remember_sticky(record: dict[str, Any]) -> None:
+        """Bind a sticky Conversation to the model that actually answered.
+
+        A successful chat Record is the same evidence a restart seeds from
+        (ADR 0013), so the live and the restarted views never disagree.
+        """
+        if record.get("kind") != CHAT_KIND:
+            return
+        meta = record.get("meta") or {}
+        if meta.get("interrupted") or meta.get("rpd_exempt"):
+            return
+        requested = meta.get("requested_model")
+        resolved = meta.get("resolved_model")
+        if not isinstance(requested, str) or not is_sticky_pool_name(requested):
+            return
+        if not isinstance(resolved, str):
+            return
+        pool = pool_for(requested, config.pools)
+        if pool is None or resolved not in pool.members:
+            return
+        messages = (record.get("request") or {}).get("messages")
+        if not isinstance(messages, list):
+            return
+        key = conversation_key(messages)
+        previous = sticky.get(key, requested)
+        action = "reused" if previous == resolved else "drift" if previous else "new"
+        sticky.bind(key, requested, resolved)
+        record["meta"]["sticky"] = action
+        import datetime
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        print(f"[sticky] {stamp} {resolved} | conv={key[:8]} | {action}", flush=True)
+
     async def persist(record: dict[str, Any], markdown: bool) -> None:
         async with write_lock:
+            remember_sticky(record)
             await store.append(record)
             log_chat_tokens(record)
             conversation = index.apply(record)
@@ -1313,13 +1353,20 @@ def create_app(
             attempts: list[dict[str, Any]] = []
             if pool is not None:
                 routing_meta["requested_model"] = requested_model
+                conv_key = (
+                    conversation_key(chat_request.messages)
+                    if is_sticky_pool_name(requested_model)
+                    else None
+                )
                 counts = rpd_counts(store.records, pool.members)
                 tried: frozenset[str] = frozenset()
                 decision: Decision | None = None
                 selected = False
                 while True:
                     candidate = choose_member(
-                        pool, limiter, counts, exclude=tried, cooling=cooling
+                        pool, limiter, counts, exclude=tried, cooling=cooling,
+                        sticky=sticky, conv_key=conv_key,
+                        sticky_name=requested_model,
                     )
                     if candidate is None:
                         break
@@ -1453,14 +1500,24 @@ def create_app(
         # reasoning_content deltas. Requests that explicitly set
         # reasoning_effort="none" are left as ordinary streams.
         thinking_replay = False
-        if config.gemini_thinking and chat_request is not None and chat_request.stream:
+        repair_tools = config.dedupe_tool_arguments and chat_request is not None
+        replay_thinking = (
+            config.gemini_thinking and chat_request is not None and chat_request.stream
+        )
+        if repair_tools or replay_thinking:
             try:
-                replay_payload = json.loads(body)
+                decoded = json.loads(body)
             except ValueError:
-                replay_payload = None
-            if isinstance(replay_payload, dict) and inject_thinking(replay_payload):
-                body = json.dumps(replay_payload, ensure_ascii=False).encode("utf-8")
-                thinking_replay = True
+                decoded = None
+            if isinstance(decoded, dict):
+                changed = False
+                if repair_tools and dedupe_tool_call_arguments(decoded):
+                    changed = True
+                if replay_thinking and inject_thinking(decoded):
+                    changed = True
+                    thinking_replay = True
+                if changed:
+                    body = json.dumps(decoded, ensure_ascii=False).encode("utf-8")
 
         wait_model = (
             chat_request.model

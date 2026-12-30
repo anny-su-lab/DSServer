@@ -15,6 +15,12 @@ keep_raw_sse = true
 # non-streaming call with thinking_config and replay the result as SSE with
 # reasoning_content deltas so clients can render the thinking process.
 gemini_thinking = true
+# WorkBuddy can serialise a tool call's arguments JSON with a repeated object
+# key (seen on the Agent call: two "description" entries). Gemini answers the
+# whole request with a bare 400 INVALID_ARGUMENT. Rewrite only the argument
+# strings that actually repeat a key, keeping the last value; everything else
+# passes through untouched.
+dedupe_tool_arguments = true
 
 # A Pool member that just answered 429/5xx is ranked last for this many
 # seconds before it competes on RPD again. Upstream refusals now raise that
@@ -62,9 +68,13 @@ tpm = 230000
 rpm = 12
 tpm = 230000
 
-# Model Pools (ADR 0010). Only `pool:`-prefixed names are routed; a plain model
-# name stays transparent and strictly sticky. Members must share one family
-# and tier so drifting never crosses a thought-signature boundary.
+# Model Pools (ADR 0010). Only virtual prefixes are routed; a plain model name
+# stays transparent and strictly sticky. Members must share one family and tier
+# so drifting never crosses a thought-signature boundary.
+#   pool:<name>        rebalances on every Request (least-loaded member)
+#   sticky-pool:<name> first turn balances, then the same Conversation keeps
+#                      its last successful member (ADR 0013); a Cooldown or a
+#                      local rate wall still forces a drift
 # Gemini 4 is deliberately kept out; Lite models have their own pool below.
 [pools."gemini-3-flash"]
 members = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3-flash-preview"]

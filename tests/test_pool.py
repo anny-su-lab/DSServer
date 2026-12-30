@@ -7,12 +7,15 @@ import pytest
 from dsserver.pool import (
     COOLABLE_STATUSES,
     POOL_PREFIX,
+    STICKY_POOL_PREFIX,
     Cooldown,
     ModelPool,
+    Sticky,
     _day_key,
     PoolConfigError,
     choose_member,
     is_pool_name,
+    is_sticky_pool_name,
     model_family_tier,
     parse_pools,
     pool_for,
@@ -45,8 +48,10 @@ def test_parse_pools_accepts_single_family_tier():
     pools = parse_pools(raw, LIMITS)
     assert pools["gemini-3-flash"].members == ("gemini-3.6-flash", "gemini-3.8-flash")
     assert pool_for("pool:gemini-3-flash", pools) is pools["gemini-3-flash"]
+    assert pool_for("sticky-pool:gemini-3-flash", pools) is pools["gemini-3-flash"]
     assert pool_for("gemini-3-flash", pools) is None
     assert is_pool_name("pool:gemini-3-flash")
+    assert is_sticky_pool_name("sticky-pool:gemini-3-flash")
     assert not is_pool_name("gemini-3.8-flash")
 
 
@@ -78,7 +83,9 @@ def test_parse_pools_rejects_mixed_family():
         {"unknown": {"members": ["not-a-model"]}},
         {"dup": {"members": ["gemini-3.6-flash", "gemini-3.6-flash"]}},
         {"nested": {"members": ["pool:gemini-3-flash"]}},
+        {"nested_sticky": {"members": ["sticky-pool:gemini-3-flash"]}},
         {"pool:bad": {"members": ["gemini-3.6-flash"]}},
+        {"sticky-pool:bad": {"members": ["gemini-3.6-flash"]}},
     ],
 )
 def test_parse_pools_rejects_invalid(raw):
@@ -188,6 +195,73 @@ def test_choose_member_prefers_lowest_rpd():
     counts = {"gemini-3.6-flash": 5, "gemini-3.8-flash": 1}
 
     assert choose_member(pool, limiter, counts) == "gemini-3.8-flash"
+
+
+def test_choose_member_prefers_sticky_member_over_lower_rpd():
+    # ADR 0013: a sticky Conversation keeps the member that last worked even
+    # when a sibling has a lower RPD.
+    pool = ModelPool("p", ("gemini-3.6-flash", "gemini-3.8-flash"), "3", "flash")
+    limiter = RateLimiter(LIMITS, clock=lambda: 0.0)
+    counts = {"gemini-3.6-flash": 9, "gemini-3.8-flash": 0}
+    sticky = Sticky()
+    sticky.bind("conv", "pool:p", "gemini-3.6-flash")
+
+    assert choose_member(pool, limiter, counts, sticky=sticky, conv_key="conv") == "gemini-3.6-flash"
+
+
+def test_choose_member_cooling_still_outranks_sticky():
+    # A model that just refused is not reused just because it worked earlier.
+    pool = ModelPool("p", ("gemini-3.6-flash", "gemini-3.8-flash"), "3", "flash")
+    limiter = RateLimiter(LIMITS, clock=lambda: 0.0)
+    cooling = Cooldown(60, clock=lambda: 0.0)
+    counts = {"gemini-3.6-flash": 0, "gemini-3.8-flash": 0}
+    sticky = Sticky()
+    sticky.bind("conv", "pool:p", "gemini-3.6-flash")
+    cooling.mark("gemini-3.6-flash")
+
+    assert choose_member(
+        pool, limiter, counts, cooling=cooling, sticky=sticky, conv_key="conv"
+    ) == "gemini-3.8-flash"
+
+
+def test_sticky_bind_get_unbind_and_pool_scope():
+    sticky = Sticky()
+    sticky.bind("conv", "sticky-pool:gemini-3-flash", "gemini-3.6-flash")
+
+    assert sticky.get("conv", "sticky-pool:gemini-3-flash") == "gemini-3.6-flash"
+    # The virtual name is part of the key: another pool name is independent.
+    assert sticky.get("conv", "sticky-pool:gemini-3-flash-lite") is None
+    sticky.unbind("conv", "sticky-pool:gemini-3-flash")
+    assert sticky.get("conv", "sticky-pool:gemini-3-flash") is None
+
+
+def test_sticky_seed_reads_last_effective_chat_only():
+    from dsserver.markdown import conversation_key
+
+    msgs = [{"role": "user", "content": "hi"}]
+    key = conversation_key(msgs)
+    records = [
+        # Older success on 3.6, then a later success on 3.8: 3.8 must win.
+        {"kind": "chat", "request": {"model": "sticky-pool:gemini-3-flash", "messages": msgs},
+         "meta": {"requested_model": "sticky-pool:gemini-3-flash", "resolved_model": "gemini-3.6-flash"}},
+        {"kind": "chat", "request": {"model": "sticky-pool:gemini-3-flash", "messages": msgs},
+         "meta": {"requested_model": "sticky-pool:gemini-3-flash", "resolved_model": "gemini-3.8-flash"}},
+        # A failure never makes a model "effective".
+        {"kind": "failure", "request": {"model": "sticky-pool:gemini-3-flash", "messages": msgs},
+         "meta": {"requested_model": "sticky-pool:gemini-3-flash", "resolved_model": "gemini-3-flash-preview"}},
+        # A plain pool request shares no binding with the sticky name.
+        {"kind": "chat", "request": {"model": "pool:gemini-3-flash", "messages": msgs},
+         "meta": {"requested_model": "pool:gemini-3-flash", "resolved_model": "gemini-3-flash-preview"}},
+    ]
+    pools = parse_pools(
+        {"gemini-3-flash": {"members": ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3-flash-preview"]}},
+        LIMITS,
+    )
+    sticky = Sticky()
+    sticky.seed(records, pools, conversation_key)
+
+    assert sticky.get(key, "sticky-pool:gemini-3-flash") == "gemini-3.8-flash"
+    assert sticky.get(key, "pool:gemini-3-flash") is None
 
 
 def test_choose_member_breaks_rpd_tie_by_headroom():

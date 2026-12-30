@@ -39,6 +39,10 @@ class Config:
     rate_limits: dict[str, RateLimit] = field(default_factory=dict)
     pools: dict[str, ModelPool] = field(default_factory=dict)
     gemini_thinking: bool = False
+    # Google rejects function-call arguments whose JSON repeats an object key;
+    # repair those strings before forwarding (see toolargs.py). Off for the
+    # DeepSeek instance, which stays transparent.
+    dedupe_tool_arguments: bool = False
     # Seconds a Pool member is skipped after an Upstream 429/5xx (ADR 0011).
     # Zero disables cooling and restores the old always-pick-the-freest rule.
     cooldown_seconds: float = 60.0
@@ -103,6 +107,7 @@ def load_config(path: str | Path = "config.toml") -> Config:
         rate_limits=rate_limits,
         pools=pools,
         gemini_thinking=bool(data.get("gemini_thinking", False)),
+        dedupe_tool_arguments=bool(data.get("dedupe_tool_arguments", False)),
         cooldown_seconds=float(data.get("cooldown_seconds", Config.cooldown_seconds)),
     )
 
